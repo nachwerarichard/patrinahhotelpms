@@ -11491,7 +11491,6 @@ const createSaleTool = async ({
 
         const qty = Number(quantity);
         const sp = Number(sellingPrice);
-        const bp = Number(buyingPrice || 0);
 
         if (!normalizedItem) {
             return {
@@ -11552,6 +11551,13 @@ const createSaleTool = async ({
                         date: saleDate,
                         session
                     });
+                // ==========================================================
+// GET BUYING PRICE FROM TODAY'S INVENTORY
+// ==========================================================
+
+const bp = Number(
+    todayInventory.buyingprice || 0
+);
 
                 if (!previousInventory) {
 
