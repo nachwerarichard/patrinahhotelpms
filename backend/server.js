@@ -12016,96 +12016,311 @@ const adjustInventoryStockTool = async ({
         const normalizedItem =
             normalizeItemName(item);
 
+        const today = new Date();
+
         // --------------------------------------------------
-        // GET OR CREATE TODAY'S DAILY INVENTORY RECORD
+        // CHECK WHETHER TODAY'S RECORD ALREADY EXISTS
         // --------------------------------------------------
 
+        const startOfDay =
+            getStartOfDay(today);
+
+        const endOfDay =
+            getEndOfDay(today);
+
+        const escapedItem =
+            normalizedItem.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                '\\$&'
+            );
+
         let inventory =
-            await getOrCreateDailyInventory({
+            await Inventory.findOne({
                 hotelId,
-                item: normalizedItem,
+
+                item: {
+                    $regex:
+                        `^${escapedItem}$`,
+                    $options: 'i'
+                },
+
                 department,
-                date: new Date()
+
+                date: {
+                    $gte: startOfDay,
+                    $lte: endOfDay
+                }
             });
 
         // --------------------------------------------------
-        // UPDATE ONLY ITEM CONFIGURATION
+        // NEW ITEM / NEW DAILY RECORD
         // --------------------------------------------------
 
-        inventory.department =
-            department;
+        if (!inventory) {
 
-        inventory.buyingprice =
-            Number(
-                buyingprice ??
-                inventory.buyingprice ??
-                0
-            );
+            const previousInventory =
+                await Inventory.findOne({
+                    hotelId,
 
-        inventory.sellingprice =
-            Number(
-                sellingprice ??
-                inventory.sellingprice ??
-                0
-            );
+                    item: {
+                        $regex:
+                            `^${escapedItem}$`,
+                        $options: 'i'
+                    },
 
-        inventory.lowStock =
-            Number(
-                lowStock ??
-                inventory.lowStock ??
-                5
-            );
+                    department,
 
-        inventory.trackInventory =
-            trackInventory !== false;
+                    date: {
+                        $lt: startOfDay
+                    }
+                })
+                .sort({
+                    date: -1
+                });
+
+            // --------------------------------------------------
+            // DETERMINE OPENING STOCK
+            // --------------------------------------------------
+
+            const hasPreviousInventory =
+                !!previousInventory;
+
+            const openingStock =
+                hasPreviousInventory
+                    ? Number(previousInventory.closing || 0)
+                    : Number(opening || 0);
+
+            // --------------------------------------------------
+            // IMPORTANT:
+            //
+            // For a completely new item, the supplied purchases,
+            // sales and spoilage can be used.
+            //
+            // If the item has previous history, today's opening
+            // comes from the previous closing and we start today's
+            // purchases/sales/spoilage at zero.
+            // --------------------------------------------------
+
+            const purchaseAmount =
+                hasPreviousInventory
+                    ? 0
+                    : Number(purchases || 0);
+
+            const salesAmount =
+                hasPreviousInventory
+                    ? 0
+                    : Number(sales || 0);
+
+            const spoilageAmount =
+                hasPreviousInventory
+                    ? 0
+                    : Number(spoilage || 0);
+
+            const closingStock =
+                openingStock +
+                purchaseAmount -
+                salesAmount -
+                spoilageAmount;
+
+            // --------------------------------------------------
+            // NEVER CREATE NEGATIVE STOCK
+            // --------------------------------------------------
+
+            if (closingStock < 0) {
+
+                return {
+                    success: false,
+
+                    reason:
+                        "NEGATIVE_STOCK",
+
+                    message:
+                        `Cannot create inventory for "${normalizedItem}" because the resulting stock would be negative.`,
+
+                    inventory: {
+                        opening:
+                            openingStock,
+
+                        purchases:
+                            purchaseAmount,
+
+                        sales:
+                            salesAmount,
+
+                        spoilage:
+                            spoilageAmount,
+
+                        closing:
+                            closingStock
+                    }
+                };
+            }
+
+            // --------------------------------------------------
+            // CREATE TODAY'S DAILY RECORD
+            // --------------------------------------------------
+
+            inventory =
+                new Inventory({
+
+                    hotelId,
+
+                    item:
+                        normalizedItem,
+
+                    department,
+
+                    opening:
+                        openingStock,
+
+                    purchases:
+                        purchaseAmount,
+
+                    sales:
+                        salesAmount,
+
+                    spoilage:
+                        spoilageAmount,
+
+                    closing:
+                        closingStock,
+
+                    buyingprice:
+                        Number(
+                            buyingprice ?? 0
+                        ),
+
+                    sellingprice:
+                        Number(
+                            sellingprice ?? 0
+                        ),
+
+                    lowStock:
+                        Number(
+                            lowStock ?? 5
+                        ),
+
+                    trackInventory:
+                        trackInventory !== false,
+
+                    date:
+                        startOfDay
+                });
+        }
 
         // --------------------------------------------------
-        // IMPORTANT:
-        // DO NOT overwrite:
-        //
-        // inventory.opening
-        // inventory.purchases
-        // inventory.sales
-        // inventory.spoilage
-        //
-        // These are the daily ledger values.
+        // EXISTING TODAY'S RECORD
         // --------------------------------------------------
 
-        inventory.closing =
-            getAvailableStock(inventory);
+        else {
+
+            // --------------------------------------------------
+            // IMPORTANT:
+            //
+            // DO NOT overwrite today's:
+            //
+            // opening
+            // purchases
+            // sales
+            // spoilage
+            //
+            // Those are the daily inventory ledger.
+            // --------------------------------------------------
+
+            // Update department/configuration
+
+            inventory.department =
+                department;
+
+            // --------------------------------------------------
+            // UPDATE BUYING PRICE
+            // --------------------------------------------------
+
+            inventory.buyingprice =
+                Number(
+                    buyingprice ??
+                    inventory.buyingprice ??
+                    0
+                );
+
+            // --------------------------------------------------
+            // UPDATE SELLING PRICE
+            //
+            // IMPORTANT: use sellingprice, not sellingPrice.
+            // --------------------------------------------------
+
+            inventory.sellingprice =
+                Number(
+                    sellingprice ??
+                    inventory.sellingprice ??
+                    0
+                );
+
+            // --------------------------------------------------
+            // UPDATE LOW STOCK LEVEL
+            // --------------------------------------------------
+
+            inventory.lowStock =
+                Number(
+                    lowStock ??
+                    inventory.lowStock ??
+                    5
+                );
+
+            // --------------------------------------------------
+            // UPDATE INVENTORY TRACKING
+            // --------------------------------------------------
+
+            inventory.trackInventory =
+                trackInventory !== false;
+
+            // --------------------------------------------------
+            // RECALCULATE TODAY'S CLOSING STOCK
+            // --------------------------------------------------
+
+            inventory.closing =
+                getAvailableStock(inventory);
+        }
 
         // --------------------------------------------------
-        // SAFETY CHECK
+        // FINAL SAFETY CHECK
         // --------------------------------------------------
 
         if (
-            inventory.closing < 0
+            Number(inventory.closing) < 0
         ) {
 
             return {
                 success: false,
-                reason: "NEGATIVE_STOCK",
+
+                reason:
+                    "NEGATIVE_STOCK",
+
                 message:
-                    `Inventory update would result in negative stock for "${inventory.item}".`,
-                inventory: {
-                    opening: inventory.opening,
-                    purchases: inventory.purchases,
-                    sales: inventory.sales,
-                    spoilage: inventory.spoilage,
-                    closing: inventory.closing
-                }
+                    `Inventory update would result in negative stock for "${inventory.item}".`
             };
         }
 
+        // --------------------------------------------------
+        // SAVE
+        // --------------------------------------------------
+
         await inventory.save();
 
+        // --------------------------------------------------
+        // AUDIT
+        // --------------------------------------------------
+
         await writeAuditLog({
+
             action:
                 "AI Copilot Inventory Item Created/Updated",
 
-            success: true,
+            success:
+                true,
 
             details: {
+
                 inventoryId:
                     inventory._id,
 
@@ -12115,14 +12330,40 @@ const adjustInventoryStockTool = async ({
                 department:
                     inventory.department,
 
+                opening:
+                    inventory.opening,
+
+                purchases:
+                    inventory.purchases,
+
+                sales:
+                    inventory.sales,
+
+                spoilage:
+                    inventory.spoilage,
+
+                closing:
+                    inventory.closing,
+
+                buyingprice:
+                    inventory.buyingprice,
+
+                sellingprice:
+                    inventory.sellingprice,
+
                 date:
                     inventory.date
             }
         });
 
+        // --------------------------------------------------
+        // RESPONSE
+        // --------------------------------------------------
+
         return {
 
-            success: true,
+            success:
+                true,
 
             message:
                 `Inventory item "${inventory.item}" is ready.`,
@@ -12139,17 +12380,21 @@ const adjustInventoryStockTool = async ({
         );
 
         return {
-            success: false,
+
+            success:
+                false,
+
             reason:
                 "INVENTORY_ITEM_ERROR",
+
             message:
                 "Inventory item could not be created or updated.",
+
             error:
                 error.message
         };
     }
 };
-
         // ====================================================================
         // 8. KITCHEN STATUS TOOLS
         // ====================================================================
