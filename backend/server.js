@@ -11989,7 +11989,7 @@ const adjustInventoryStockTool = async ({
     }
 };
 
-        const createOrUpdateInventoryItemTool = async ({
+       const createOrUpdateInventoryItemTool = async ({
     item,
     department = 'Bar',
     opening = 0,
@@ -12009,8 +12009,7 @@ const adjustInventoryStockTool = async ({
             return {
                 success: false,
                 reason: "INVALID_ITEM",
-                message:
-                    "Inventory item name is required."
+                message: "Inventory item name is required."
             };
         }
 
@@ -12018,7 +12017,7 @@ const adjustInventoryStockTool = async ({
             normalizeItemName(item);
 
         // --------------------------------------------------
-        // GET TODAY'S RECORD
+        // GET OR CREATE TODAY'S DAILY INVENTORY RECORD
         // --------------------------------------------------
 
         let inventory =
@@ -12030,40 +12029,73 @@ const adjustInventoryStockTool = async ({
             });
 
         // --------------------------------------------------
-        // IMPORTANT:
-        // Only update configuration/pricing here.
-        //
-        // Do NOT overwrite today's sales/purchases/spoilage.
+        // UPDATE ONLY ITEM CONFIGURATION
         // --------------------------------------------------
 
         inventory.department =
             department;
 
         inventory.buyingprice =
-            Number(buyingprice || inventory.buyingprice || 0);
+            Number(
+                buyingprice ??
+                inventory.buyingprice ??
+                0
+            );
 
         inventory.sellingprice =
-            Number(sellingprice || inventory.sellingprice || 0);
+            Number(
+                sellingprice ??
+                inventory.sellingprice ??
+                0
+            );
 
         inventory.lowStock =
-            Number(lowStock ?? inventory.lowStock ?? 5);
+            Number(
+                lowStock ??
+                inventory.lowStock ??
+                5
+            );
 
         inventory.trackInventory =
             trackInventory !== false;
 
         // --------------------------------------------------
-        // DO NOT DO THIS:
+        // IMPORTANT:
+        // DO NOT overwrite:
         //
-        // inventory.sales = Number(sales || 0);
-        // inventory.purchases = Number(purchases || 0);
-        // inventory.spoilage = Number(spoilage || 0);
+        // inventory.opening
+        // inventory.purchases
+        // inventory.sales
+        // inventory.spoilage
         //
-        // because that can overwrite today's accumulated
-        // transactions.
+        // These are the daily ledger values.
         // --------------------------------------------------
 
         inventory.closing =
             getAvailableStock(inventory);
+
+        // --------------------------------------------------
+        // SAFETY CHECK
+        // --------------------------------------------------
+
+        if (
+            inventory.closing < 0
+        ) {
+
+            return {
+                success: false,
+                reason: "NEGATIVE_STOCK",
+                message:
+                    `Inventory update would result in negative stock for "${inventory.item}".`,
+                inventory: {
+                    opening: inventory.opening,
+                    purchases: inventory.purchases,
+                    sales: inventory.sales,
+                    spoilage: inventory.spoilage,
+                    closing: inventory.closing
+                }
+            };
+        }
 
         await inventory.save();
 
@@ -12080,7 +12112,8 @@ const adjustInventoryStockTool = async ({
                 item:
                     inventory.item,
 
-                department,
+                department:
+                    inventory.department,
 
                 date:
                     inventory.date
@@ -12116,7 +12149,6 @@ const adjustInventoryStockTool = async ({
         };
     }
 };
-
 
         // ====================================================================
         // 8. KITCHEN STATUS TOOLS
