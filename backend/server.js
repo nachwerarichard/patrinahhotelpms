@@ -11551,13 +11551,6 @@ const createSaleTool = async ({
                         date: saleDate,
                         session
                     });
-                // ==========================================================
-// GET BUYING PRICE FROM TODAY'S INVENTORY
-// ==========================================================
-
-const bp = Number(
-    todayInventory.buyingprice || 0
-);
 
                 if (!previousInventory) {
 
@@ -11603,6 +11596,14 @@ const bp = Number(
                         date: saleDate
                     });
             }
+
+            // ==========================================================
+// GET BUYING PRICE FROM TODAY'S INVENTORY
+// ==========================================================
+
+const bp = Number(
+    todayInventory.buyingprice || 0
+);
 
 
             // ==========================================================
