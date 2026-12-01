@@ -11996,13 +11996,17 @@ const adjustInventoryStockTool = async ({
     purchases = 0,
     sales = 0,
     spoilage = 0,
-    buyingprice = 0,
-    sellingprice = 0,
+    buyingprice = null,
+    sellingprice = null,
     lowStock = 5,
     trackInventory = true
 }) => {
 
     try {
+
+        // --------------------------------------------------
+        // VALIDATE ITEM
+        // --------------------------------------------------
 
         if (!item || !String(item).trim()) {
 
@@ -12016,11 +12020,8 @@ const adjustInventoryStockTool = async ({
         const normalizedItem =
             normalizeItemName(item);
 
-        const today = new Date();
-
-        // --------------------------------------------------
-        // CHECK WHETHER TODAY'S RECORD ALREADY EXISTS
-        // --------------------------------------------------
+        const today =
+            new Date();
 
         const startOfDay =
             getStartOfDay(today);
@@ -12034,8 +12035,13 @@ const adjustInventoryStockTool = async ({
                 '\\$&'
             );
 
+        // --------------------------------------------------
+        // FIND TODAY'S RECORD
+        // --------------------------------------------------
+
         let inventory =
             await Inventory.findOne({
+
                 hotelId,
 
                 item: {
@@ -12052,14 +12058,20 @@ const adjustInventoryStockTool = async ({
                 }
             });
 
-        // --------------------------------------------------
-        // NEW ITEM / NEW DAILY RECORD
-        // --------------------------------------------------
+        // ==================================================
+        // CASE 1:
+        // TODAY'S RECORD DOES NOT EXIST
+        // ==================================================
 
         if (!inventory) {
 
+            // --------------------------------------------------
+            // FIND PREVIOUS INVENTORY RECORD
+            // --------------------------------------------------
+
             const previousInventory =
                 await Inventory.findOne({
+
                     hotelId,
 
                     item: {
@@ -12073,8 +12085,8 @@ const adjustInventoryStockTool = async ({
                     date: {
                         $lt: startOfDay
                     }
-                })
-                .sort({
+
+                }).sort({
                     date: -1
                 });
 
@@ -12082,39 +12094,43 @@ const adjustInventoryStockTool = async ({
             // DETERMINE OPENING STOCK
             // --------------------------------------------------
 
-            const hasPreviousInventory =
-                !!previousInventory;
+            let openingStock;
 
-            const openingStock =
-                hasPreviousInventory
-                    ? Number(previousInventory.closing || 0)
-                    : Number(opening || 0);
+            if (previousInventory) {
+
+                // Existing item:
+                // today's opening = previous closing
+
+                openingStock =
+                    Number(
+                        previousInventory.closing || 0
+                    );
+
+            } else {
+
+                // Completely new item:
+                // use supplied opening
+
+                openingStock =
+                    Number(opening || 0);
+            }
 
             // --------------------------------------------------
-            // IMPORTANT:
-            //
-            // For a completely new item, the supplied purchases,
-            // sales and spoilage can be used.
-            //
-            // If the item has previous history, today's opening
-            // comes from the previous closing and we start today's
-            // purchases/sales/spoilage at zero.
+            // TODAY'S INITIAL TRANSACTIONS
             // --------------------------------------------------
 
             const purchaseAmount =
-                hasPreviousInventory
-                    ? 0
-                    : Number(purchases || 0);
+                Number(purchases || 0);
 
             const salesAmount =
-                hasPreviousInventory
-                    ? 0
-                    : Number(sales || 0);
+                Number(sales || 0);
 
             const spoilageAmount =
-                hasPreviousInventory
-                    ? 0
-                    : Number(spoilage || 0);
+                Number(spoilage || 0);
+
+            // --------------------------------------------------
+            // CALCULATE CLOSING
+            // --------------------------------------------------
 
             const closingStock =
                 openingStock +
@@ -12123,21 +12139,26 @@ const adjustInventoryStockTool = async ({
                 spoilageAmount;
 
             // --------------------------------------------------
-            // NEVER CREATE NEGATIVE STOCK
+            // PREVENT NEGATIVE STOCK
             // --------------------------------------------------
 
-            if (closingStock < 0) {
+            if (
+                trackInventory !== false &&
+                closingStock < 0
+            ) {
 
                 return {
+
                     success: false,
 
                     reason:
                         "NEGATIVE_STOCK",
 
                     message:
-                        `Cannot create inventory for "${normalizedItem}" because the resulting stock would be negative.`,
+                        `Cannot create/update "${normalizedItem}" because the resulting stock would be negative.`,
 
                     inventory: {
+
                         opening:
                             openingStock,
 
@@ -12157,7 +12178,7 @@ const adjustInventoryStockTool = async ({
             }
 
             // --------------------------------------------------
-            // CREATE TODAY'S DAILY RECORD
+            // CREATE TODAY'S RECORD
             // --------------------------------------------------
 
             inventory =
@@ -12186,18 +12207,34 @@ const adjustInventoryStockTool = async ({
                         closingStock,
 
                     buyingprice:
-                        Number(
-                            buyingprice ?? 0
-                        ),
+                        buyingPrice !== null &&
+                        buyingPrice !== undefined
+                            ? Number(buyingPrice)
+                            : (
+                                previousInventory
+                                    ? Number(
+                                        previousInventory.buyingprice || 0
+                                    )
+                                    : 0
+                            ),
 
                     sellingprice:
-                        Number(
-                            sellingprice ?? 0
-                        ),
+                        sellingprice !== null &&
+                        sellingprice !== undefined
+                            ? Number(sellingprice)
+                            : (
+                                previousInventory
+                                    ? Number(
+                                        previousInventory.sellingprice || 0
+                                    )
+                                    : 0
+                            ),
 
                     lowStock:
                         Number(
-                            lowStock ?? 5
+                            previousInventory?.lowStock ??
+                            lowStock ??
+                            5
                         ),
 
                     trackInventory:
@@ -12208,57 +12245,74 @@ const adjustInventoryStockTool = async ({
                 });
         }
 
-        // --------------------------------------------------
-        // EXISTING TODAY'S RECORD
-        // --------------------------------------------------
+        // ==================================================
+        // CASE 2:
+        // TODAY'S RECORD ALREADY EXISTS
+        // ==================================================
 
         else {
 
             // --------------------------------------------------
-            // IMPORTANT:
+            // ADD NEW TRANSACTIONS
             //
-            // DO NOT overwrite today's:
-            //
-            // opening
-            // purchases
-            // sales
-            // spoilage
-            //
-            // Those are the daily inventory ledger.
+            // DO NOT REPLACE EXISTING VALUES
             // --------------------------------------------------
 
-            // Update department/configuration
+            if (Number(purchases) > 0) {
+
+                inventory.purchases =
+                    Number(
+                        inventory.purchases || 0
+                    ) +
+                    Number(purchases);
+            }
+
+            if (Number(sales) > 0) {
+
+                inventory.sales =
+                    Number(
+                        inventory.sales || 0
+                    ) +
+                    Number(sales);
+            }
+
+            if (Number(spoilage) > 0) {
+
+                inventory.spoilage =
+                    Number(
+                        inventory.spoilage || 0
+                    ) +
+                    Number(spoilage);
+            }
+
+            // --------------------------------------------------
+            // UPDATE PRICES ONLY WHEN PROVIDED
+            // --------------------------------------------------
+
+            if (
+                buyingprice !== null &&
+                buyingprice !== undefined
+            ) {
+
+                inventory.buyingprice =
+                    Number(buyingprice);
+            }
+
+            if (
+                sellingprice !== null &&
+                sellingprice !== undefined
+            ) {
+
+                inventory.sellingprice =
+                    Number(sellingprice);
+            }
+
+            // --------------------------------------------------
+            // UPDATE CONFIGURATION
+            // --------------------------------------------------
 
             inventory.department =
                 department;
-
-            // --------------------------------------------------
-            // UPDATE BUYING PRICE
-            // --------------------------------------------------
-
-            inventory.buyingprice =
-                Number(
-                    buyingprice ??
-                    inventory.buyingprice ??
-                    0
-                );
-
-            // --------------------------------------------------
-            // UPDATE SELLING PRICE
-            //
-            // IMPORTANT: use sellingprice, not sellingPrice.
-            // --------------------------------------------------
-
-            inventory.sellingprice =
-                Number(
-                    sellingprice ??
-                    inventory.sellingprice ??
-                    0
-                );
-
-            // --------------------------------------------------
-            // UPDATE LOW STOCK LEVEL
-            // --------------------------------------------------
 
             inventory.lowStock =
                 Number(
@@ -12267,30 +12321,28 @@ const adjustInventoryStockTool = async ({
                     5
                 );
 
-            // --------------------------------------------------
-            // UPDATE INVENTORY TRACKING
-            // --------------------------------------------------
-
             inventory.trackInventory =
                 trackInventory !== false;
 
             // --------------------------------------------------
-            // RECALCULATE TODAY'S CLOSING STOCK
+            // RECALCULATE CLOSING
             // --------------------------------------------------
 
             inventory.closing =
                 getAvailableStock(inventory);
         }
 
-        // --------------------------------------------------
-        // FINAL SAFETY CHECK
-        // --------------------------------------------------
+        // ==================================================
+        // FINAL VALIDATION
+        // ==================================================
 
         if (
+            inventory.trackInventory !== false &&
             Number(inventory.closing) < 0
         ) {
 
             return {
+
                 success: false,
 
                 reason:
@@ -12314,7 +12366,7 @@ const adjustInventoryStockTool = async ({
         await writeAuditLog({
 
             action:
-                "AI Copilot Inventory Item Created/Updated",
+                "AI Copilot Inventory Created/Updated",
 
             success:
                 true,
@@ -12366,7 +12418,7 @@ const adjustInventoryStockTool = async ({
                 true,
 
             message:
-                `Inventory item "${inventory.item}" is ready.`,
+                `Inventory updated successfully: "${inventory.item}".`,
 
             inventory:
                 inventory.toObject()
