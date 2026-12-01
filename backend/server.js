@@ -11173,7 +11173,71 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 // DO NOT create another /api/ai/manager-chat route.
 // DO NOT change your existing /api/... endpoints.
 // ============================================================================
+const getStartOfDay = (date = new Date()) => {
+    const d = new Date(date);
+    d.setHours(0, 0, 0, 0);
+    return d;
+};
 
+const getEndOfDay = (date = new Date()) => {
+    const d = new Date(date);
+    d.setHours(23, 59, 59, 999);
+    return d;
+};
+
+const findInventoryForDay = async ({
+    hotelId,
+    item,
+    department,
+    date,
+    session
+}) => {
+
+    return Inventory.findOne({
+        hotelId,
+        item: {
+            $regex: `^${item.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                '\\$&'
+            )}$`,
+            $options: 'i'
+        },
+        department,
+        date: {
+            $gte: getStartOfDay(date),
+            $lte: getEndOfDay(date)
+        }
+    })
+    .sort({ updatedAt: -1 })
+    .session(session);
+};
+const findPreviousInventory = async ({
+    hotelId,
+    item,
+    department,
+    date,
+    session
+}) => {
+
+    return Inventory.findOne({
+        hotelId,
+        item: {
+            $regex: `^${item.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                '\\$&'
+            )}$`,
+            $options: 'i'
+        },
+        department,
+        date: {
+            $lt: getStartOfDay(date)
+        }
+    })
+    .sort({
+        date: -1
+    })
+    .session(session);
+};
 app.post('/api/ai/manager-chat', auth, async (req, res) => {
 
     try {
@@ -11424,6 +11488,7 @@ const createSaleTool = async ({
     try {
 
         const normalizedItem = normalizeItemName(item);
+
         const qty = Number(quantity);
         const sp = Number(sellingPrice);
         const bp = Number(buyingPrice || 0);
@@ -11456,56 +11521,116 @@ const createSaleTool = async ({
 
         await session.withTransaction(async () => {
 
+            const saleDate = new Date();
+
             // ==========================================================
-            // FIND CURRENT INVENTORY RECORD
+            // 1. FIND TODAY'S INVENTORY RECORD
             // ==========================================================
 
-            const inventory = await Inventory.findOne({
-                hotelId,
-                item: {
-                    $regex: `^${normalizedItem.replace(
-                        /[.*+?^${}()|[\]\\]/g,
-                        '\\$&'
-                    )}$`,
-                    $options: 'i'
-                },
-                department
-            }).sort({
-                date: -1,
-                updatedAt: -1
-            }).session(session);
+            let todayInventory =
+                await findInventoryForDay({
+                    hotelId,
+                    item: normalizedItem,
+                    department,
+                    date: saleDate,
+                    session
+                });
 
-            if (!inventory) {
-                throw new Error(
-                    `Inventory item "${normalizedItem}" was not found in department "${department}".`
-                );
+
+            // ==========================================================
+            // 2. IF TODAY'S RECORD DOES NOT EXIST,
+            //    CREATE IT FROM PREVIOUS CLOSING STOCK
+            // ==========================================================
+
+            if (!todayInventory) {
+
+                const previousInventory =
+                    await findPreviousInventory({
+                        hotelId,
+                        item: normalizedItem,
+                        department,
+                        date: saleDate,
+                        session
+                    });
+
+                if (!previousInventory) {
+
+                    throw new Error(
+                        `No previous inventory record was found for "${normalizedItem}".`
+                    );
+                }
+
+                const previousClosing =
+                    Number(
+                        previousInventory.closing || 0
+                    );
+
+                todayInventory =
+                    new Inventory({
+                        hotelId,
+                        item: normalizedItem,
+                        department,
+
+                        // Carry yesterday's closing forward
+                        opening: previousClosing,
+
+                        // New day starts at zero transactions
+                        purchases: 0,
+                        sales: 0,
+                        spoilage: 0,
+
+                        // Initial closing is yesterday's closing
+                        closing: previousClosing,
+
+                        buyingprice:
+                            previousInventory.buyingprice,
+
+                        sellingprice:
+                            previousInventory.sellingprice,
+
+                        lowStock:
+                            previousInventory.lowStock,
+
+                        trackInventory:
+                            previousInventory.trackInventory,
+
+                        date: saleDate
+                    });
             }
 
+
             // ==========================================================
-            // CHECK CURRENT STOCK
+            // 3. CHECK TODAY'S AVAILABLE STOCK
             // ==========================================================
 
             const availableStock =
                 Math.max(
                     0,
-                    Number(inventory.opening || 0) +
-                    Number(inventory.purchases || 0) -
-                    Number(inventory.sales || 0) -
-                    Number(inventory.spoilage || 0)
+
+                    Number(todayInventory.opening || 0) +
+
+                    Number(todayInventory.purchases || 0) -
+
+                    Number(todayInventory.sales || 0) -
+
+                    Number(todayInventory.spoilage || 0)
                 );
 
+
             if (
-                inventory.trackInventory !== false &&
+                todayInventory.trackInventory !== false &&
                 availableStock < qty
             ) {
+
                 throw new Error(
                     `Insufficient stock for "${normalizedItem}". ` +
                     `Available: ${availableStock}, requested: ${qty}.`
                 );
             }
 
+
             // ==========================================================
-            // CREATE SALE
+            // 4. CREATE SALE TRANSACTION
             // ==========================================================
 
             const sale = new Sale({
@@ -11513,68 +11638,142 @@ const createSaleTool = async ({
                 department,
                 item: normalizedItem,
 
-                // IMPORTANT:
-                // These match YOUR Sale schema
+                // Match YOUR Sale schema
                 number: qty,
                 bp,
                 sp,
 
                 paymentMethod,
                 recordedBy: username,
-                date: new Date()
+                date: saleDate
             });
 
-            await sale.save({ session });
+            await sale.save({
+                session
+            });
+
 
             // ==========================================================
-            // UPDATE CURRENT INVENTORY
+            // 5. UPDATE TODAY'S INVENTORY
             // ==========================================================
 
-            if (inventory.trackInventory !== false) {
+            if (
+                todayInventory.trackInventory !== false
+            ) {
 
-                inventory.sales =
-                    Number(inventory.sales || 0) + qty;
+                todayInventory.sales =
+                    Number(
+                        todayInventory.sales || 0
+                    ) + qty;
 
-                inventory.closing =
+
+                todayInventory.closing =
                     Math.max(
                         0,
-                        Number(inventory.opening || 0) +
-                        Number(inventory.purchases || 0) -
-                        Number(inventory.sales || 0) -
-                        Number(inventory.spoilage || 0)
-                    );
 
-                await inventory.save({ session });
+                        Number(
+                            todayInventory.opening || 0
+                        ) +
+
+                        Number(
+                            todayInventory.purchases || 0
+                        ) -
+
+                        Number(
+                            todayInventory.sales || 0
+                        ) -
+
+                        Number(
+                            todayInventory.spoilage || 0
+                        )
+                    );
             }
 
+
+            await todayInventory.save({
+                session
+            });
+
+
+            // ==========================================================
+            // 6. RETURN CURRENT STOCK POSITION
+            // ==========================================================
+
             const remainingStock =
-                inventory.trackInventory === false
+                todayInventory.trackInventory === false
                     ? null
-                    : inventory.closing;
+                    : todayInventory.closing;
+
 
             result = {
+
                 saleId: sale._id,
+
                 item: normalizedItem,
+
                 department,
+
                 quantity: qty,
+
                 sellingPrice: sp,
-                total: qty * sp,
-                remainingStock
+
+                total:
+                    qty * sp,
+
+                inventory: {
+
+                    date:
+                        todayInventory.date,
+
+                    opening:
+                        todayInventory.opening,
+
+                    purchases:
+                        todayInventory.purchases,
+
+                    sales:
+                        todayInventory.sales,
+
+                    spoilage:
+                        todayInventory.spoilage,
+
+                    closing:
+                        todayInventory.closing,
+
+                    remainingStock
+                }
             };
+
         });
+
+
+        // ==========================================================
+        // 7. AUDIT
+        // ==========================================================
 
         await writeAuditLog({
-            action: 'Sale Created by AI Copilot',
+
+            action:
+                'Sale Created by AI Copilot',
+
             success: true,
+
             details: result
+
         });
 
+
         return {
+
             success: true,
+
             message:
                 `Sale recorded successfully: ${qty} x "${normalizedItem}".`,
+
             sale: result
+
         };
+
 
     } catch (error) {
 
@@ -11584,320 +11783,332 @@ const createSaleTool = async ({
         );
 
         return {
+
             success: false,
-            reason: 'SALE_CREATION_ERROR',
-            message: error.message
+
+            reason:
+                'SALE_CREATION_ERROR',
+
+            message:
+                error.message
+
         };
 
     } finally {
 
         await session.endSession();
+
     }
 };
-
 
         // ====================================================================
         // 6. EXISTING AUTONOMOUS INVENTORY TOOL
         // ====================================================================
+const adjustInventoryStockTool = async ({
+    item,
+    department = 'Bar',
+    adjustment,
+    reason = "AI Copilot stock adjustment"
+}) => {
+
+    try {
+
+        const qty = Number(adjustment);
+
+        if (
+            !Number.isFinite(qty) ||
+            qty === 0
+        ) {
+            return {
+                success: false,
+                reason: "INVALID_ADJUSTMENT",
+                message:
+                    "Stock adjustment must be a non-zero number."
+            };
+        }
+
+        if (!item || !String(item).trim()) {
+            return {
+                success: false,
+                reason: "INVALID_ITEM",
+                message:
+                    "Inventory item name is required."
+            };
+        }
+
+        const normalizedItem =
+            normalizeItemName(item);
+
+        // --------------------------------------------------
+        // GET TODAY'S INVENTORY RECORD
+        // --------------------------------------------------
+
+        const inventory =
+            await getOrCreateDailyInventory({
+                hotelId,
+                item: normalizedItem,
+                department,
+                date: new Date()
+            });
+
+        // --------------------------------------------------
+        // CURRENT STOCK
+        // --------------------------------------------------
+
+        const currentStock =
+            getAvailableStock(inventory);
+
+        const newStock =
+            currentStock + qty;
+
+        if (newStock < 0) {
+
+            return {
+                success: false,
+                reason: "NEGATIVE_STOCK",
+                message:
+                    `Adjustment would create negative stock. ` +
+                    `Current stock: ${currentStock}, ` +
+                    `adjustment: ${qty}.`
+            };
+        }
+
+        // --------------------------------------------------
+        // POSITIVE = PURCHASE
+        // NEGATIVE = SPOILAGE
+        // --------------------------------------------------
+
+        if (qty > 0) {
+
+            inventory.purchases =
+                Number(inventory.purchases || 0) +
+                qty;
+
+        } else {
+
+            inventory.spoilage =
+                Number(inventory.spoilage || 0) +
+                Math.abs(qty);
+        }
+
+        // --------------------------------------------------
+        // RECALCULATE TODAY'S CLOSING
+        // --------------------------------------------------
+
+        inventory.closing =
+            getAvailableStock(inventory);
+
+        await inventory.save();
+
+        // --------------------------------------------------
+        // AUDIT
+        // --------------------------------------------------
+
+        await writeAuditLog({
+            action:
+                "AI Copilot Inventory Adjustment",
+
+            success: true,
+
+            details: {
+                inventoryId:
+                    inventory._id,
+
+                item:
+                    normalizedItem,
+
+                department,
+
+                adjustment:
+                    qty,
+
+                reason,
+
+                previousStock:
+                    currentStock,
+
+                newStock:
+                    inventory.closing,
+
+                date:
+                    inventory.date
+            }
+        });
+
+        return {
+
+            success: true,
+
+            message:
+                `Inventory adjusted successfully.`,
+
+            item:
+                normalizedItem,
+
+            department,
+
+            adjustment:
+                qty,
+
+            previousStock:
+                currentStock,
+
+            newStock:
+                inventory.closing,
+
+            inventoryId:
+                inventory._id,
+
+            date:
+                inventory.date
+        };
+
+    } catch (error) {
+
+        console.error(
+            "AI inventory adjustment error:",
+            error
+        );
+
+        return {
+            success: false,
+            reason:
+                "INVENTORY_ADJUSTMENT_ERROR",
+            message:
+                "Inventory adjustment failed.",
+            error:
+                error.message
+        };
+    }
+};
 
         const createOrUpdateInventoryItemTool = async ({
-            item,
-            department = 'Bar',
-            opening = 0,
-            purchases = 0,
-            sales = 0,
-            spoilage = 0,
-            buyingprice = 0,
-            sellingprice = 0,
-            lowStock = 5,
-            trackInventory = true
-        }) => {
+    item,
+    department = 'Bar',
+    opening = 0,
+    purchases = 0,
+    sales = 0,
+    spoilage = 0,
+    buyingprice = 0,
+    sellingprice = 0,
+    lowStock = 5,
+    trackInventory = true
+}) => {
 
-            try {
+    try {
 
-                if (!item || !String(item).trim()) {
+        if (!item || !String(item).trim()) {
 
-                    return {
-                        success: false,
-                        reason:
-                            "INVALID_ITEM",
-                        message:
-                            "Inventory item name is required."
-                    };
-                }
+            return {
+                success: false,
+                reason: "INVALID_ITEM",
+                message:
+                    "Inventory item name is required."
+            };
+        }
 
+        const normalizedItem =
+            normalizeItemName(item);
 
-                const normalizedItem =
-                    normalizeItemName(item);
+        // --------------------------------------------------
+        // GET TODAY'S RECORD
+        // --------------------------------------------------
 
+        let inventory =
+            await getOrCreateDailyInventory({
+                hotelId,
+                item: normalizedItem,
+                department,
+                date: new Date()
+            });
 
-                let inventory =
-                    await Inventory.findOne({
-                        hotelId,
-                        item: {
-                            $regex:
-                                `^${normalizedItem.replace(
-                                    /[.*+?^${}()|[\]\\]/g,
-                                    '\\$&'
-                                )}$`,
-                            $options: 'i'
-                        },
-                        department
-                    });
+        // --------------------------------------------------
+        // IMPORTANT:
+        // Only update configuration/pricing here.
+        //
+        // Do NOT overwrite today's sales/purchases/spoilage.
+        // --------------------------------------------------
 
+        inventory.department =
+            department;
 
-                if (!inventory) {
+        inventory.buyingprice =
+            Number(buyingprice || inventory.buyingprice || 0);
 
-                    inventory =
-                        new Inventory({
-                            hotelId,
-                            item:
-                                normalizedItem,
-                            department,
-                            opening:
-                                Number(opening || 0),
-                            purchases:
-                                Number(purchases || 0),
-                            sales:
-                                Number(sales || 0),
-                            spoilage:
-                                Number(spoilage || 0),
-                            buyingprice:
-                                Number(buyingprice || 0),
-                            sellingprice:
-                                Number(sellingprice || 0),
-                            lowStock:
-                                Number(lowStock || 5),
-                            trackInventory:
-                                trackInventory !== false
-                        });
+        inventory.sellingprice =
+            Number(sellingprice || inventory.sellingprice || 0);
 
-                } else {
+        inventory.lowStock =
+            Number(lowStock ?? inventory.lowStock ?? 5);
 
-                    inventory.department =
-                        department;
+        inventory.trackInventory =
+            trackInventory !== false;
 
-                    inventory.buyingprice =
-                        Number(buyingprice);
+        // --------------------------------------------------
+        // DO NOT DO THIS:
+        //
+        // inventory.sales = Number(sales || 0);
+        // inventory.purchases = Number(purchases || 0);
+        // inventory.spoilage = Number(spoilage || 0);
+        //
+        // because that can overwrite today's accumulated
+        // transactions.
+        // --------------------------------------------------
 
-                    inventory.sellingprice =
-                        Number(sellingprice);
+        inventory.closing =
+            getAvailableStock(inventory);
 
-                    inventory.lowStock =
-                        Number(lowStock);
+        await inventory.save();
 
-                    inventory.trackInventory =
-                        trackInventory !== false;
-                }
+        await writeAuditLog({
+            action:
+                "AI Copilot Inventory Item Created/Updated",
 
+            success: true,
 
-                inventory.closing =
-                    getAvailableStock(
-                        inventory
-                    );
+            details: {
+                inventoryId:
+                    inventory._id,
 
-                await inventory.save();
+                item:
+                    inventory.item,
 
+                department,
 
-                await writeAuditLog({
-                    action:
-                        "AI Copilot Inventory Item Created/Updated",
-                    success: true,
-                    details: {
-                        inventoryId:
-                            inventory._id,
-                        item:
-                            inventory.item
-                    }
-                });
-
-
-                return {
-                    success: true,
-                    message:
-                        `Inventory item "${inventory.item}" is ready.`,
-                    inventory:
-                        inventory.toObject()
-                };
-
-            } catch (error) {
-
-                console.error(
-                    "AI inventory create/update error:",
-                    error
-                );
-
-                return {
-                    success: false,
-                    reason:
-                        "INVENTORY_ITEM_ERROR",
-                    message:
-                        "Inventory item could not be created or updated.",
-                    error:
-                        error.message
-                };
+                date:
+                    inventory.date
             }
+        });
+
+        return {
+
+            success: true,
+
+            message:
+                `Inventory item "${inventory.item}" is ready.`,
+
+            inventory:
+                inventory.toObject()
         };
 
+    } catch (error) {
 
-        // ====================================================================
-        // 7. AUTONOMOUS STOCK ADJUSTMENT
-        // ====================================================================
+        console.error(
+            "AI inventory create/update error:",
+            error
+        );
 
-        const adjustInventoryStockTool = async ({
-            item,
-            department = 'Bar',
-            adjustment,
-            reason = "AI Copilot stock adjustment"
-        }) => {
-
-            try {
-
-                const qty =
-                    Number(adjustment);
-
-                if (
-                    !Number.isFinite(qty) ||
-                    qty === 0
-                ) {
-
-                    return {
-                        success: false,
-                        reason:
-                            "INVALID_ADJUSTMENT",
-                        message:
-                            "Stock adjustment must be a non-zero number."
-                    };
-                }
-
-
-                const normalizedItem =
-                    normalizeItemName(item);
-
-
-                const inventory =
-                    await Inventory.findOne({
-                        hotelId,
-                        item: {
-                            $regex:
-                                `^${normalizedItem.replace(
-                                    /[.*+?^${}()|[\]\\]/g,
-                                    '\\$&'
-                                )}$`,
-                            $options: 'i'
-                        },
-                        department
-                    });
-
-
-                if (!inventory) {
-
-                    return {
-                        success: false,
-                        reason:
-                            "INVENTORY_NOT_FOUND",
-                        message:
-                            `Inventory item "${normalizedItem}" was not found.`
-                    };
-                }
-
-
-                const currentStock =
-                    getAvailableStock(
-                        inventory
-                    );
-
-
-                const newStock =
-                    currentStock + qty;
-
-
-                if (newStock < 0) {
-
-                    return {
-                        success: false,
-                        reason:
-                            "NEGATIVE_STOCK",
-                        message:
-                            `Adjustment would create negative stock. ` +
-                            `Current stock: ${currentStock}, adjustment: ${qty}.`
-                    };
-                }
-
-
-                if (qty > 0) {
-
-                    inventory.purchases =
-                        Number(
-                            inventory.purchases || 0
-                        ) + qty;
-
-                } else {
-
-                    inventory.spoilage =
-                        Number(
-                            inventory.spoilage || 0
-                        ) + Math.abs(qty);
-                }
-
-
-                inventory.closing =
-                    getAvailableStock(
-                        inventory
-                    );
-
-
-                await inventory.save();
-
-
-                await writeAuditLog({
-                    action:
-                        "AI Copilot Inventory Adjustment",
-                    success: true,
-                    details: {
-                        item:
-                            normalizedItem,
-                        adjustment:
-                            qty,
-                        reason,
-                        newStock:
-                            inventory.closing
-                    }
-                });
-
-
-                return {
-                    success: true,
-                    message:
-                        `Inventory adjusted successfully.`,
-                    item:
-                        normalizedItem,
-                    adjustment:
-                        qty,
-                    previousStock:
-                        currentStock,
-                    newStock:
-                        inventory.closing
-                };
-
-            } catch (error) {
-
-                console.error(
-                    "AI inventory adjustment error:",
-                    error
-                );
-
-                return {
-                    success: false,
-                    reason:
-                        "INVENTORY_ADJUSTMENT_ERROR",
-                    message:
-                        "Inventory adjustment failed.",
-                    error:
-                        error.message
-                };
-            }
+        return {
+            success: false,
+            reason:
+                "INVENTORY_ITEM_ERROR",
+            message:
+                "Inventory item could not be created or updated.",
+            error:
+                error.message
         };
+    }
+};
 
 
         // ====================================================================
