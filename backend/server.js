@@ -11409,425 +11409,191 @@ app.post('/api/ai/manager-chat', auth, async (req, res) => {
         // ====================================================================
         // 5. EXISTING AUTONOMOUS SALES TOOL
         // ====================================================================
-
-        const createSaleTool = async ({
-            item,
-            department = 'Bar',
-            quantity,
-            sellingPrice,
-            buyingPrice = 0,
-            accountId = null
-        }) => {
-
-            try {
-
-                const normalizedItem =
-                    normalizeItemName(item);
-
-                const qty =
-                    Number(quantity);
-
-                const sellPrice =
-                    Number(sellingPrice);
-
-                const buyPrice =
-                    Number(buyingPrice || 0);
-
-
-                if (!normalizedItem) {
-
-                    return {
-                        success: false,
-                        reason: "INVALID_ITEM",
-                        message:
-                            "Sale item is required."
-                    };
-                }
-
-
-                if (
-                    !Number.isFinite(qty) ||
-                    qty <= 0
-                ) {
-
-                    return {
-                        success: false,
-                        reason: "INVALID_QUANTITY",
-                        message:
-                            "Sale quantity must be greater than zero."
-                    };
-                }
-
-
-                if (
-                    !Number.isFinite(sellPrice) ||
-                    sellPrice < 0
-                ) {
-
-                    return {
-                        success: false,
-                        reason: "INVALID_SELLING_PRICE",
-                        message:
-                            "A valid selling price is required."
-                    };
-                }
-
-
-                // ------------------------------------------------------------
-                // CHECK INVENTORY BEFORE SALE
-                // ------------------------------------------------------------
-
-                const stockCheck =
-                    await checkInventoryAvailability({
-                        item: normalizedItem,
-                        quantity: qty,
-                        department
-                    });
-
-
-                if (!stockCheck.allowed) {
-
-                    await writeAuditLog({
-                        action:
-                            "Sale Rejected by AI Copilot",
-                        success: false,
-                        details:
-                            stockCheck.message
-                    });
-
-                    return {
-                        success: false,
-                        reason:
-                            stockCheck.reason,
-                        item:
-                            normalizedItem,
-                        requestedQuantity:
-                            qty,
-                        availableQuantity:
-                            stockCheck.availableQuantity || 0,
-                        message:
-                            stockCheck.message
-                    };
-                }
-
-
-                // ------------------------------------------------------------
-                // CALCULATE SALE
-                // ------------------------------------------------------------
-
-                const total =
-                    qty * sellPrice;
-
-                const totalBuyingCost =
-                    qty * buyPrice;
-
-                const profit =
-                    total - totalBuyingCost;
-
-                const percentageprofit =
-                    total > 0
-                        ? (profit / total) * 100
-                        : 0;
-
-
-                // ------------------------------------------------------------
-                // UPDATE INVENTORY
-                // ------------------------------------------------------------
-
-                let updatedInventory =
-                    stockCheck.inventory;
-
-
-                if (stockCheck.stockTracked) {
-
-                    const currentInventory =
-                        await Inventory.findOne({
-                            _id:
-                                stockCheck.inventory._id,
-                            hotelId
-                        });
-
-
-                    if (!currentInventory) {
-
-                        return {
-                            success: false,
-                            reason:
-                                "INVENTORY_DISAPPEARED",
-                            message:
-                                `Inventory record for "${normalizedItem}" ` +
-                                `could not be found. Sale was not created.`
-                        };
-                    }
-
-
-                    const currentAvailable =
-                        getAvailableStock(
-                            currentInventory
-                        );
-
-
-                    if (currentAvailable < qty) {
-
-                        return {
-                            success: false,
-                            reason:
-                                "STOCK_CHANGED",
-                            item:
-                                normalizedItem,
-                            availableQuantity:
-                                currentAvailable,
-                            requestedQuantity:
-                                qty,
-                            message:
-                                `Stock changed before the sale could be completed. ` +
-                                `Available: ${currentAvailable}, requested: ${qty}.`
-                        };
-                    }
-
-
-                    currentInventory.sales =
-                        Number(currentInventory.sales || 0) +
-                        qty;
-
-                    currentInventory.closing =
-                        getAvailableStock(
-                            currentInventory
-                        );
-
-                    await currentInventory.save();
-
-                    updatedInventory =
-                        currentInventory;
-                }
-
-
-                // ------------------------------------------------------------
-                // CREATE SALE RECORD
-                // ------------------------------------------------------------
-
-                const sale =
-                    await Sale.create({
-                        hotelId,
-                        department,
-                        item:
-                            normalizedItem,
-                        number:
-                            qty,
-                        bp:
-                            buyPrice,
-                        sp:
-                            sellPrice,
-                        profit,
-                        percentageprofit,
-                        paymentMethod:
-                            accountId
-                                ? 'Folio'
-                                : undefined,
-                        recordedBy:
-                            username,
-                        date:
-                            new Date()
-                    });
-
-
-                // ------------------------------------------------------------
-                // OPTIONAL FOLIO POSTING
-                // ------------------------------------------------------------
-
-                let folioResult = null;
-
-
-                if (accountId) {
-
-                    const account =
-                        await ClientAccount.findOne({
-                            _id: accountId,
-                            hotelId
-                        });
-
-
-                    if (!account) {
-
-                        // Roll back inventory if folio does not exist.
-                        if (
-                            stockCheck.stockTracked &&
-                            updatedInventory
-                        ) {
-
-                            updatedInventory.sales =
-                                Math.max(
-                                    0,
-                                    Number(
-                                        updatedInventory.sales || 0
-                                    ) - qty
-                                );
-
-                            updatedInventory.closing =
-                                getAvailableStock(
-                                    updatedInventory
-                                );
-
-                            await updatedInventory.save();
-                        }
-
-
-                        await Sale.deleteOne({
-                            _id: sale._id
-                        });
-
-
-                        return {
-                            success: false,
-                            reason:
-                                "FOLIO_NOT_FOUND",
-                            message:
-                                "The requested guest folio was not found. Sale was not completed."
-                        };
-                    }
-
-
-                    if (account.isClosed) {
-
-                        if (
-                            stockCheck.stockTracked &&
-                            updatedInventory
-                        ) {
-
-                            updatedInventory.sales =
-                                Math.max(
-                                    0,
-                                    Number(
-                                        updatedInventory.sales || 0
-                                    ) - qty
-                                );
-
-                            updatedInventory.closing =
-                                getAvailableStock(
-                                    updatedInventory
-                                );
-
-                            await updatedInventory.save();
-                        }
-
-
-                        await Sale.deleteOne({
-                            _id: sale._id
-                        });
-
-
-                        return {
-                            success: false,
-                            reason:
-                                "FOLIO_CLOSED",
-                            message:
-                                "The guest folio is already closed. Sale was not completed."
-                        };
-                    }
-
-
-                    account.charges =
-                        account.charges || [];
-
-                    account.charges.push({
-                        description:
-                            `${normalizedItem} x${qty}`,
-                        amount:
-                            total,
-                        quantity:
-                            qty,
-                        number:
-                            qty,
-                        sp:
-                            sellPrice,
-                        bp:
-                            buyPrice,
-                        type:
-                            department === 'Restaurant'
-                                ? 'Restaurant'
-                                : 'Bar',
-                        date:
-                            new Date()
-                    });
-
-
-                    account.totalCharges =
-                        Number(account.totalCharges || 0) +
-                        total;
-
-
-                    await account.save();
-
-
-                    folioResult = {
-                        success: true,
-                        accountId:
-                            account._id,
-                        amount:
-                            total
-                    };
-                }
-
-
-                await writeAuditLog({
-                    action:
-                        "AI Copilot Sale Created",
-                    success: true,
-                    details: {
-                        saleId:
-                            sale._id,
-                        item:
-                            normalizedItem,
-                        quantity:
-                            qty,
-                        department,
-                        total,
-                        accountId
-                    }
-                });
-
-
-                return {
-                    success: true,
-                    message:
-                        `Sale of ${qty} x ${normalizedItem} recorded successfully.`,
-                    saleId:
-                        sale._id,
-                    item:
-                        normalizedItem,
-                    quantity:
-                        qty,
-                    department,
-                    sellingPrice:
-                        sellPrice,
-                    total,
-                    profit,
-                    inventoryRemaining:
-                        stockCheck.stockTracked
-                            ? getAvailableStock(updatedInventory)
-                            : null,
-                    folio:
-                        folioResult
-                };
-
-            } catch (error) {
-
-                console.error(
-                    "AI create sale error:",
-                    error
+const createSaleTool = async ({
+    item,
+    department = 'Bar',
+    quantity,
+    sellingPrice,
+    buyingPrice = 0,
+    accountId = null,
+    paymentMethod = 'Cash'
+}) => {
+
+    const session = await mongoose.startSession();
+
+    try {
+
+        const normalizedItem = normalizeItemName(item);
+        const qty = Number(quantity);
+        const sp = Number(sellingPrice);
+        const bp = Number(buyingPrice || 0);
+
+        if (!normalizedItem) {
+            return {
+                success: false,
+                reason: 'INVALID_ITEM',
+                message: 'Sale item is required.'
+            };
+        }
+
+        if (!Number.isFinite(qty) || qty <= 0) {
+            return {
+                success: false,
+                reason: 'INVALID_QUANTITY',
+                message: 'Sale quantity must be greater than zero.'
+            };
+        }
+
+        if (!Number.isFinite(sp) || sp < 0) {
+            return {
+                success: false,
+                reason: 'INVALID_SELLING_PRICE',
+                message: 'Selling price must be zero or greater.'
+            };
+        }
+
+        let result;
+
+        await session.withTransaction(async () => {
+
+            // ==========================================================
+            // FIND CURRENT INVENTORY RECORD
+            // ==========================================================
+
+            const inventory = await Inventory.findOne({
+                hotelId,
+                item: {
+                    $regex: `^${normalizedItem.replace(
+                        /[.*+?^${}()|[\]\\]/g,
+                        '\\$&'
+                    )}$`,
+                    $options: 'i'
+                },
+                department
+            }).sort({
+                date: -1,
+                updatedAt: -1
+            }).session(session);
+
+            if (!inventory) {
+                throw new Error(
+                    `Inventory item "${normalizedItem}" was not found in department "${department}".`
+                );
+            }
+
+            // ==========================================================
+            // CHECK CURRENT STOCK
+            // ==========================================================
+
+            const availableStock =
+                Math.max(
+                    0,
+                    Number(inventory.opening || 0) +
+                    Number(inventory.purchases || 0) -
+                    Number(inventory.sales || 0) -
+                    Number(inventory.spoilage || 0)
                 );
 
-                return {
-                    success: false,
-                    reason:
-                        "SALE_CREATION_ERROR",
-                    message:
-                        "Sale could not be completed.",
-                    error:
-                        error.message
-                };
+            if (
+                inventory.trackInventory !== false &&
+                availableStock < qty
+            ) {
+                throw new Error(
+                    `Insufficient stock for "${normalizedItem}". ` +
+                    `Available: ${availableStock}, requested: ${qty}.`
+                );
             }
+
+            // ==========================================================
+            // CREATE SALE
+            // ==========================================================
+
+            const sale = new Sale({
+                hotelId,
+                department,
+                item: normalizedItem,
+
+                // IMPORTANT:
+                // These match YOUR Sale schema
+                number: qty,
+                bp,
+                sp,
+
+                paymentMethod,
+                recordedBy: username,
+                date: new Date()
+            });
+
+            await sale.save({ session });
+
+            // ==========================================================
+            // UPDATE CURRENT INVENTORY
+            // ==========================================================
+
+            if (inventory.trackInventory !== false) {
+
+                inventory.sales =
+                    Number(inventory.sales || 0) + qty;
+
+                inventory.closing =
+                    Math.max(
+                        0,
+                        Number(inventory.opening || 0) +
+                        Number(inventory.purchases || 0) -
+                        Number(inventory.sales || 0) -
+                        Number(inventory.spoilage || 0)
+                    );
+
+                await inventory.save({ session });
+            }
+
+            const remainingStock =
+                inventory.trackInventory === false
+                    ? null
+                    : inventory.closing;
+
+            result = {
+                saleId: sale._id,
+                item: normalizedItem,
+                department,
+                quantity: qty,
+                sellingPrice: sp,
+                total: qty * sp,
+                remainingStock
+            };
+        });
+
+        await writeAuditLog({
+            action: 'Sale Created by AI Copilot',
+            success: true,
+            details: result
+        });
+
+        return {
+            success: true,
+            message:
+                `Sale recorded successfully: ${qty} x "${normalizedItem}".`,
+            sale: result
         };
+
+    } catch (error) {
+
+        console.error(
+            'AI createSaleTool error:',
+            error
+        );
+
+        return {
+            success: false,
+            reason: 'SALE_CREATION_ERROR',
+            message: error.message
+        };
+
+    } finally {
+
+        await session.endSession();
+    }
+};
 
 
         // ====================================================================
